@@ -1,6 +1,9 @@
-# MuseChartWeaver v1.0
+# MuseChartWeaver 推理器 v1.0
 
-将 MP3/WAV/FLAC/OGG 通过模型转换为可用的 MDM，同时输出可选的 `events.json` 和推理报告。
+这是与训练器 v6.1、`schema_version=61` 配套的本地推理器。推理器产品版本仍为
+v1.0。它将
+MP3/WAV/FLAC/OGG 通过模型转换为可用的 MDM，同时输出可选的
+`events.json` 和推理报告。
 
 ## 启动
 
@@ -12,7 +15,22 @@
 
 ## 模型
 
-还没有提供，不要急（
+默认模型已经放在：
+
+```text
+inference/checkpoints/MuseChartWeaver v1.0.pt
+```
+
+推理器 v1.0 只接受训练器 v6.1 的 `hierarchical_event_realizer_v6_1`
+checkpoint；v6.0 及更早模型与当前训练/解码契约不兼容，启动时会给出明确提示。
+推理器的默认事件阈值为 `0.45`。事件密度档分别使用 `casual=0.55`、
+`balanced=0.45`、`aggressive=0.35`；checkpoint 内记录的校准阈值仅保留在报告中。
+
+推理先生成整曲 17 通道音乐结构，经过 Phrase Planner 与 VQ Pattern 预测，再以
+重叠音频分块生成候选 onset。候选事件组成 token 后，由 Event Transformer 同时
+执行 KEEP/DROP 筛选并安排 bundle、formation、gameplay role、体型、运动与变体，
+再由约束解码器确定 `ibms_id`，最后执行 Boss 状态机和
+持续事件边界解码。超长谱面会使用带重叠的事件窗口，不会截断尾部事件。
 
 ## GUI 选项
 
@@ -34,9 +52,13 @@
   右侧按原游戏比例组合唱片底图和圆形封面，并实时显示场景、标题、作者、
   难度颜色与等级星星；等级数字使用 `assets/fonts` 中的游戏字体。
   MDM 中仍会使用圆形透明封面。
-- 事件秩序化：整理局部突兀怪物和异常半个 `0E`。
-- 双轨修复：将普通怪和 Boss 双轨整理为经典双轨。
-- 明显错误修复：处理双齿轮、双音符/红心、音符/红心参与双轨，以及异轨长按期间出现音符/红心等持续事件冲突。
+- 事件秩序化：整理局部突兀的 ordinary 怪物（`01`～`0B`）和异常半个 `0E`；
+  不覆盖 v6.1 独立学习的突袭怪 `0C`、摆锤 `0D` 与 Boss role。
+- 双轨修复：用户喜好项。v6.1 已保证普通双轨两侧使用同一 ID；开启后会进一步把普通怪双轨改成经典 `0E`，并规范 Boss 双轨攻击。
+- 明显错误修复：v6.1 约束解码后的第二道安全检查，处理双齿轮、双音符/红心、
+  无长按依据的怪物+音符、连打怪持续期内的动作冲突和 Boss 空转。
+  齿轮+异轨怪物/红心/音符以及有上下文支持的长按期间音符/红心会保留；
+  连打怪若在长按持续期间开始，则不分轨道直接移除。
 - 三种优化均默认开启，也可以分别关闭；它们不会移动踩点时间。
 
 GUI 使用的唱片、难度、字体和场景预览素材均位于 `inference/assets`，不依赖
@@ -51,7 +73,7 @@ GUI 使用的唱片、难度、字体和场景预览素材均位于 `inference/a
 ```powershell
 cd .\inference
 .\.venv\Scripts\python.exe -X utf8 .\generate_mdm.py "D:\Music\song.mp3" `
-  --checkpoint ".\checkpoints\MuseChart_v1.0.pt" `
+  --checkpoint ".\checkpoints\MuseChartWeaver v1.0.pt" `
   --difficulty 2 `
   --play-level 7 `
   --output ".\output\song_map2.mdm"
@@ -69,6 +91,7 @@ generate_mdm.bat "D:\Music\song.mp3" --difficulty 2 --play-level 7
 --checkpoint #模型路径
 --profile #casual|balanced|aggressive
 --threshold #0-1
+--layout-orientation #整谱轨道方向条件 0|1；当前模型默认使用 0
 --event-ordering / --no-event-ordering  #是否开启事件秩序化
 --double-optimization / --no-double-optimization #是否开启双轨修复
 --obvious-error-repair / --no-obvious-error-repair #是否开启错误修复

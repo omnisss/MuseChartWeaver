@@ -133,7 +133,7 @@ class GuiCommandTests(unittest.TestCase):
             audio=Path("song.mp3"), checkpoint=Path("best.pt"),
             output=Path("song_map2.mdm"), difficulty=2, play_level="7",
             profile="balanced", threshold=None, bpm_mode="auto", bpm=None,
-            title="", artist="", level_designer="MuseChartWeave",
+            title="", artist="", level_designer="MuseChartWeaver",
             scene="scene_01", speed=2, device="auto", cpu_threads=4,
             event_ordering=True, double_optimization=True,
             obvious_error_repair=True, optimization_matrix=False,

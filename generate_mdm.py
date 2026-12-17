@@ -26,8 +26,9 @@ from musechart_runtime.mdm import (build_bms_text, build_info_json,  # noqa: E40
 from musechart_runtime.model import MuseChartModel  # noqa: E402
 from musechart_runtime.pipeline import predict_difficulty  # noqa: E402
 from musechart_runtime.postprocessing import apply_optimizations  # noqa: E402
-from musechart_runtime.schema import (MODEL_KIND, SCHEMA_VERSION,  # noqa: E402
-                                      TRAINER_VERSION, require_v1)
+from musechart_runtime.schema import (INFERENCE_VERSION, MODEL_KIND,  # noqa: E402
+                                      SCHEMA_VERSION, TRAINER_VERSION,
+                                      require_v10)
 from musechart_runtime.tempo import estimate_tempo  # noqa: E402
 from musechart_runtime.utils import write_json  # noqa: E402
 
@@ -37,6 +38,7 @@ PROFILE_THRESHOLD_OFFSETS = {
     "balanced": 0.0,
     "aggressive": -0.10,
 }
+DEFAULT_EVENT_THRESHOLD = 0.45
 OPTIMIZATION_VARIANTS = (
     ("opt_none", False, False, False),
     ("opt_ordering", True, False, False),
@@ -64,13 +66,13 @@ def emit_ui_event(kind: str, **payload) -> None:
 
 def default_checkpoint() -> Path:
     checkpoint_dir = SCRIPT_DIR / "checkpoints"
-    for name in ("MuseChart_v1.0.pt", "best_playability.pt", "best.pt",
+    for name in ("MuseChartWeaver v1.0.pt", "best_playability.pt", "best.pt",
                  "best_playability-55.pt", "best_label.pt", "best_timing.pt",
                  "last.pt"):
         candidate = checkpoint_dir / name
         if candidate.is_file():
             return candidate
-    return checkpoint_dir / "MuseChart_v1.0.pt"
+    return checkpoint_dir / "MuseChartWeaver v1.0.pt"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -79,17 +81,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("audio", nargs="?", type=Path, default=SCRIPT_DIR / "no title.mp3",
                         help="输入音乐；省略时使用 inference/no title.mp3")
     parser.add_argument("--checkpoint", type=Path, default=default_checkpoint(),
-                        help="模型 checkpoint；默认使用 checkpoints/MuseChart_v1.0.pt")
+                        help="训练器v6.1模型checkpoint；默认使用 checkpoints/MuseChartWeaver v1.0.pt")
     parser.add_argument("--output", type=Path, help="输出 .mdm；默认保存到 inference/output/")
     parser.add_argument("--difficulty", type=int, choices=(1, 2, 3), default=2,
                         help="模型难度条件及 mapN，只能选择 1、2、3，默认 2")
     parser.add_argument("--play-level", default="7", help="选曲界面显示等级，例如 7 或 10+")
     parser.add_argument("--profile", choices=tuple(PROFILE_THRESHOLD_OFFSETS),
                         default="balanced",
-                        help="以 checkpoint 校准阈值为中心：casual +0.10，balanced 不变，aggressive -0.10")
-    parser.add_argument("--threshold", type=float, help="覆盖 profile 的 onset 阈值")
+                        help="以默认阈值 0.45 为中心：casual 0.55，balanced 0.45，aggressive 0.35")
+    parser.add_argument(
+        "--threshold", type=float,
+        help="覆盖 profile 的最终事件阈值（onset 概率 × KEEP 概率）")
     parser.add_argument("--boss-threshold", type=float, default=0.85,
-                        help="兼容旧命令；v1.0 使用状态序列解码，此参数不再参与推理")
+                        help="兼容旧命令；v6.1使用状态序列解码，此参数不再参与推理")
     parser.add_argument("--bpm", type=float,
                         help="省略则自动检测；正数为手动覆盖；0 明确禁用检测和模型 BPM 条件")
     parser.add_argument("--bpm-min", type=float, default=70.0, help="自动检测搜索下限，默认 70")
@@ -129,6 +133,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-hold", type=float, default=8.0)
     parser.add_argument("--resolution", type=int, default=960)
     parser.add_argument("--overlap-seconds", type=float)
+    parser.add_argument("--layout-orientation", type=int, choices=(0, 1),
+                        default=0,
+                        help="整谱轨道方向条件，默认 0；只有用镜像增强训练过的模型才建议使用 1")
     parser.add_argument("--cover", type=Path,
                         help="封面图片；统一居中裁剪为透明背景的 440x440 圆形 PNG")
     parser.add_argument("--no-cover", action="store_true",
@@ -275,14 +282,15 @@ def main() -> int:
         message=f"{checkpoint_path.name} · {device}",
     )
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    require_v1(checkpoint, "checkpoint")
+    require_v10(checkpoint, "checkpoint")
     config, vocabulary = checkpoint["config"], checkpoint["vocabulary"]
     if args.difficulty > int(config["model"]["max_difficulty"]):
         raise ValueError("difficulty 超出 checkpoint 支持范围")
     calibrated = float(checkpoint["calibrated_threshold"])
     profile_offset = PROFILE_THRESHOLD_OFFSETS[args.profile]
     threshold = (args.threshold if args.threshold is not None
-                 else min(0.99, max(0.01, calibrated + profile_offset)))
+                 else min(0.99, max(
+                     0.01, DEFAULT_EVENT_THRESHOLD + profile_offset)))
     if not 0 < threshold < 1:
         raise ValueError("推理阈值必须位于 (0,1)")
     overlap = (args.overlap_seconds if args.overlap_seconds is not None
@@ -335,7 +343,7 @@ def main() -> int:
         message=f"{duration_seconds:.1f} 秒 · {bpm_label}",
     )
 
-    print(f"[3/5] v1.0 整曲状态解码: difficulty={args.difficulty}, "
+    print(f"[3/5] v6.1 分层事件实现与 KEEP/DROP 解码: difficulty={args.difficulty}, "
           f"profile={args.profile}, threshold={threshold:g}")
     emit_ui_event(
         "progress", step=3, percent=29, stage="模型推理",
@@ -348,9 +356,17 @@ def main() -> int:
     def inference_progress(completed: int, total: int) -> None:
         ratio = completed / max(1, total)
         emit_ui_event(
-            "progress", step=3, percent=round(29 + ratio * 52, 1),
+            "progress", step=3, percent=round(29 + ratio * 41, 1),
             stage="模型推理",
             message=f"已分析 {completed}/{total} 个音频分块",
+        )
+
+    def arrangement_progress(completed: int, total: int) -> None:
+        ratio = completed / max(1, total)
+        emit_ui_event(
+            "progress", step=3, percent=round(70 + ratio * 11, 1),
+            stage="整曲编排",
+            message=f"事件 Transformer {completed}/{total}",
         )
 
     events = predict_difficulty(
@@ -359,7 +375,10 @@ def main() -> int:
         overlap_seconds=overlap, max_duration=float(config["train"]["max_duration_seconds"]),
         device=device, progress=not UI_PROGRESS_ENABLED, beat_offset=beat_offset,
         beat_known=resolved_bpm > 0,
-        progress_callback=inference_progress if UI_PROGRESS_ENABLED else None)
+        progress_callback=inference_progress if UI_PROGRESS_ENABLED else None,
+        layout_orientation=args.layout_orientation,
+        arrangement_progress_callback=(
+            arrangement_progress if UI_PROGRESS_ENABLED else None))
     del model
     if device.type == "cuda":
         torch.cuda.empty_cache()
@@ -414,6 +433,8 @@ def main() -> int:
             "schema_version": SCHEMA_VERSION,
             "format": "MDMods/CustomAlbums MDM-BMS",
             "pipeline": "audio_to_mdm_v1_0",
+            "inference_version": INFERENCE_VERSION,
+            "trainer_version": TRAINER_VERSION,
             "variant": variant_name,
             "source_audio": audio_path.name,
             "audio_duration_seconds": duration_seconds,
@@ -427,9 +448,15 @@ def main() -> int:
             "torch_version": torch.__version__,
             "difficulty": args.difficulty,
             "profile": args.profile,
+            "default_event_threshold": DEFAULT_EVENT_THRESHOLD,
             "profile_threshold_offset": profile_offset,
             "threshold": threshold,
+            "candidate_proposal_threshold": float(config["train"].get(
+                "candidate_proposal_threshold", 0.05)),
+            "event_selector": "onset_probability_x_keep_probability",
+            "planner": "phrase_transformer_vq_pattern_hierarchical_realizer_v6_1",
             "boss_decoder": "learned_state_viterbi",
+            "layout_orientation": args.layout_orientation,
             "legacy_boss_threshold_ignored": args.boss_threshold,
             "checkpoint_calibrated_threshold": calibrated,
             "requested_bpm": args.bpm,
@@ -451,7 +478,8 @@ def main() -> int:
         event_document = {
             "schema_version": SCHEMA_VERSION,
             "trainer_version": TRAINER_VERSION,
-            "source": "MuseChartWeaver v1.0 local audio-to-MDM pipeline",
+            "inference_version": INFERENCE_VERSION,
+            "source": "MuseChartWeaver inference v1.0 / trainer v6.1 local audio-to-MDM pipeline",
             "model_kind": MODEL_KIND,
             "checkpoint": str(checkpoint_path),
             "checkpoint_sha256": checkpoint_hash,
@@ -468,9 +496,15 @@ def main() -> int:
             "tempo_analysis": tempo_analysis,
             "inference": {
                 "profile": args.profile,
+                "default_event_threshold": DEFAULT_EVENT_THRESHOLD,
                 "profile_threshold_offset": profile_offset,
                 "threshold": threshold,
+                "candidate_proposal_threshold": float(config["train"].get(
+                    "candidate_proposal_threshold", 0.05)),
+                "event_selector": "onset_probability_x_keep_probability",
+                "planner": "phrase_transformer_vq_pattern_hierarchical_realizer_v6_1",
                 "boss_decoder": "learned_state_viterbi",
+                "layout_orientation": args.layout_orientation,
                 "legacy_boss_threshold_ignored": args.boss_threshold,
                 "overlap_seconds": overlap,
                 "scene": args.scene,
@@ -538,12 +572,16 @@ def main() -> int:
 
     final_summary = {
         "status": "ok",
+        "inference_version": INFERENCE_VERSION,
+        "trainer_version": TRAINER_VERSION,
+        "model_kind": MODEL_KIND,
         "device": str(device),
         "duration_seconds": duration_seconds,
         "bpm": resolved_bpm,
         "bpm_source": bpm_source,
         "threshold": threshold,
         "boss_decoder": "learned_state_viterbi",
+        "layout_orientation": args.layout_orientation,
         "elapsed_seconds": time.perf_counter() - started,
         "outputs": summaries,
     }

@@ -158,6 +158,9 @@ def prepare_chart_events(
 
         if semantic in DURATION_TYPES:
             duration = min(max_hold_seconds, max(min_hold_seconds, duration))
+            if "duration_bound" in note:
+                duration = min(duration, max(
+                    0, _finite_number(note["duration_bound"], "duration_bound")))
             if audio_duration is not None:
                 duration = min(duration, audio_duration - time)
             if duration <= 0:
@@ -170,6 +173,15 @@ def prepare_chart_events(
         end = None
         if duration:
             end = max(start + 1, _quantize_slot(time + duration, bpm, resolution))
+            if "duration_bound" in note:
+                last_slot = _quantize_slot(
+                    time + float(note["duration_bound"]), bpm, resolution)
+                if last_slot <= start:
+                    if strict:
+                        raise ValueError("持续物件在当前导出精度下没有可用时隙")
+                    dropped["duration_bound_quantization_collision"] += 1
+                    continue
+                end = min(end, last_slot)
         measure = start // resolution
         if measure > 999 or (end is not None and end // resolution > 999):
             if strict:
@@ -575,7 +587,7 @@ def write_mdm(
     output: Path, *, bms_text: str, info: dict, generation: dict,
     audio: Path, difficulty: int, cover: Path | None = None,
     fallback_cover: Path | None = None,
-    include_cover: bool = True, cover_seed: str = "MuseChartWeave",
+    include_cover: bool = True, cover_seed: str = "MuseChartWeaver",
     make_demo: bool = True, demo_start: float = 0.0, demo_seconds: float = 15.0,
 ) -> dict:
     output = output.resolve()

@@ -11,7 +11,7 @@ if (-not (Test-Path -LiteralPath $pythonPath)) {
 }
 
 & $pythonPath -X utf8 .\generate_mdm.py ".\test\no title.mp3" `
-  --checkpoint ".\checkpoints\MuseChart_v1.0.pt" `
+  --checkpoint ".\checkpoints\MuseChartWeaver v1.0.pt" `
   --profile balanced `
   --difficulty 2 `
   --play-level 7 `

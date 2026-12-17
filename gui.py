@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local Tk desktop UI for the MuseChart v1.0 inference pipeline."""
+"""Local Tk desktop UI for MuseChartWeaver inference v1.0 / trainer v6.1."""
 from __future__ import annotations
 
 import json
@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -489,7 +490,9 @@ class MuseChartApp:
         self.song_preview_image: ImageTk.PhotoImage | None = None
         self.active_cover_preview: Path | None = None
         self.song_preview_job: str | None = None
-        self.preview_directory = Path(tempfile.mkdtemp(prefix="musechart-ui-"))
+        self.preview_directory = (Path(tempfile.gettempdir())
+                                  / f"musechart-ui-{uuid.uuid4().hex}")
+        self.preview_directory.mkdir()
         self.last_log_path: Path | None = None
         self.last_result: dict | None = None
 
@@ -508,7 +511,7 @@ class MuseChartApp:
     def _make_variables(self) -> None:
         checkpoint_dir = SCRIPT_DIR / "checkpoints"
         checkpoint_names = (
-            "MuseChart_v1.0.pt",
+            "MuseChartWeaver v1.0.pt",
             "best_playability.pt",
             "best.pt",
             "best_playability-55.pt",
@@ -529,7 +532,7 @@ class MuseChartApp:
         self.output_preview_var = tk.StringVar(value="最终文件：请先选择音乐")
         self.title_var = tk.StringVar()
         self.artist_var = tk.StringVar()
-        self.designer_var = tk.StringVar(value="MuseChartWeave")
+        self.designer_var = tk.StringVar(value="MuseChartWeaver")
         self.difficulty_var = tk.StringVar(value="2")
         self.play_level_var = tk.StringVar(value="7")
         self.profile_var = tk.StringVar(value="balanced")
@@ -908,7 +911,7 @@ class MuseChartApp:
         threshold_row = ttk.Frame(panel, style="Panel.TFrame")
         threshold_row.pack(fill="x", pady=(4, 0))
         ttk.Checkbutton(
-            threshold_row, text="手动覆盖 onset 阈值",
+            threshold_row, text="手动覆盖最终事件阈值",
             variable=self.manual_threshold_var,
             command=self._toggle_threshold,
         ).pack(side="left")
@@ -1249,8 +1252,6 @@ class MuseChartApp:
         width, height = max(320, width), max(180, height)
         option = SCENE_BY_ID.get(self.scene_var.get(), SCENE_OPTIONS[0])
         title = self.title_var.get().strip()
-        if not title and self.audio_var.get().strip():
-            title = Path(self.audio_var.get().strip()).stem
         try:
             difficulty = int(self.difficulty_var.get())
         except ValueError:
@@ -1319,7 +1320,7 @@ class MuseChartApp:
 
     def _choose_checkpoint(self) -> None:
         path = filedialog.askopenfilename(
-            title="选择 v1.0 checkpoint",
+            title="选择训练器 v6.1 checkpoint",
             initialdir=str(SCRIPT_DIR / "checkpoints"),
             filetypes=(("PyTorch checkpoint", "*.pt"), ("所有文件", "*.*")))
         if path:
@@ -1454,7 +1455,7 @@ class MuseChartApp:
         if not audio.is_file():
             raise ValueError("请选择存在的音乐文件")
         if not checkpoint.is_file():
-            raise ValueError("请选择存在的 v1.0 checkpoint")
+            raise ValueError("请选择存在的训练器 v6.1 checkpoint")
         difficulty = int(self.difficulty_var.get())
         if difficulty not in (1, 2, 3):
             raise ValueError("模型难度必须是 1、2 或 3")
@@ -1466,7 +1467,7 @@ class MuseChartApp:
         threshold = None
         if self.manual_threshold_var.get():
             threshold = self._finite_float(
-                self.threshold_var.get(), "onset 阈值", minimum=0.000001,
+                self.threshold_var.get(), "最终事件阈值", minimum=0.000001,
                 maximum=0.999999)
         bpm_mode = self.bpm_mode_var.get()
         bpm = None

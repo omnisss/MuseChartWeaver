@@ -1,4 +1,4 @@
-"""Conservative, independently switchable v1.0 chart repairs."""
+"""Conservative, independently switchable MuseChartWeaver v1.0 repairs."""
 from __future__ import annotations
 
 from collections import Counter, defaultdict
@@ -6,9 +6,9 @@ from collections import Counter, defaultdict
 from .schema import (BOSS_CONTROL_IDS, BOSS_PLAY_IDS, STATE_CONTROLS)
 
 
-NORMAL_MONSTER_IDS = frozenset((
+ORDINARY_MONSTER_IDS = frozenset((
     "01", "02", "03", "04", "05", "06", "07",
-    "08", "09", "0A", "0B", "0C", "0D",
+    "08", "09", "0A", "0B",
 ))
 BOSS_DOUBLE_ATTACK_IDS = frozenset(("13", "14", "15"))
 OBVIOUS_SINGLETON_TYPES = frozenset((2, 6, 7))  # gear, heart, music note
@@ -33,12 +33,21 @@ def _clear_template_fields(event: dict) -> None:
         event.pop(key, None)
 
 
-def _rewrite_id(event: dict, ibms_id: str, source: str) -> bool:
+def _rewrite_id(
+    event: dict, ibms_id: str, source: str, *, formation: str | None = None,
+) -> bool:
     original = str(event.get("ibms_id", "")).upper()
-    if original == ibms_id:
+    id_changed = original != ibms_id
+    formation_changed = (formation is not None
+                         and event.get("formation") != formation)
+    if not id_changed and not formation_changed:
         return False
-    event.setdefault("model_ibms_id", original or None)
-    event["ibms_id"] = ibms_id
+    if id_changed:
+        event.setdefault("model_ibms_id", original or None)
+        event["ibms_id"] = ibms_id
+    if formation_changed:
+        event.setdefault("model_formation", event.get("formation"))
+        event["formation"] = formation
     event["ibms_source"] = source
     _clear_template_fields(event)
     return True
@@ -67,7 +76,7 @@ def optimize_boss_sequence(
     events: list[dict], *, enabled: bool = True,
     minimum_control_gap: float = 0.30,
 ) -> tuple[list[dict], dict]:
-    """Conservatively filter impossible controls using the v1.0 state graph."""
+    """Conservatively filter impossible controls using the v6.1 state graph."""
     if minimum_control_gap < 0:
         raise ValueError("minimum_control_gap 必须大于等于 0")
     ordered = _copy_sorted(events)
@@ -207,7 +216,7 @@ def order_events(
             event for event in ordered
             if int(event.get("lane", -1)) == lane
             and int(event.get("semantic_type", -1)) == 1
-            and str(event.get("ibms_id", "")).upper() in NORMAL_MONSTER_IDS
+            and str(event.get("ibms_id", "")).upper() in ORDINARY_MONSTER_IDS
         ], key=lambda value: float(value["time"]))
         for lane in (0, 1)
     }
@@ -230,7 +239,9 @@ def order_events(
             continue
         replacement = _orphan_replacement(
             event, safe_by_lane[int(event["lane"])], limit)
-        orphan_count += int(_rewrite_id(event, replacement, "event_ordering_orphan_0e"))
+        orphan_count += int(_rewrite_id(
+            event, replacement, "event_ordering_orphan_0e",
+            formation="single"))
 
     # Decisions use one immutable ID snapshot so adjacent corrections cannot cascade.
     groups = _gameplay_groups(ordered)
@@ -241,7 +252,7 @@ def order_events(
             if int(event.get("lane", -1)) == lane
             and len(groups[round(float(event["time"]), 6)]) == 1
             and int(event.get("semantic_type", -1)) == 1
-            and str(event.get("ibms_id", "")).upper() in NORMAL_MONSTER_IDS
+            and str(event.get("ibms_id", "")).upper() in ORDINARY_MONSTER_IDS
         ]
         ids = [str(event["ibms_id"]).upper() for event in sequence]
         decisions = []
@@ -310,7 +321,8 @@ def normalize_double_ids(events: list[dict], enabled: bool = True) -> tuple[list
                 ordinary_onsets += 1
                 for event in group:
                     changed += int(_rewrite_id(
-                        event, "0E", "double_optimization"))
+                        event, "0E", "double_optimization",
+                        formation="gemini"))
                 continue
             boss_attack_pair = (
                 all(int(event.get("semantic_type", -1)) == 1 for event in group)
@@ -324,7 +336,8 @@ def normalize_double_ids(events: list[dict], enabled: bool = True) -> tuple[list
                 boss_onsets += 1
                 for event in group:
                     changed += int(_rewrite_id(
-                        event, target, "boss_double_optimization"))
+                        event, target, "boss_double_optimization",
+                        formation="boss"))
     return result, {
         "enabled": enabled,
         "optimized_onsets": ordinary_onsets + boss_onsets,
@@ -350,6 +363,7 @@ def repair_obvious_double_errors(
             "opposite_hold_pickups_removed": 0,
             "hold_mash_conflicts": 0,
             "mash_monster_conflicts": 0,
+            "mash_action_conflicts": 0,
             "idle_boss_visits_removed": 0,
             "idle_boss_controls_removed": 0,
             "idle_boss_visit_details": [],
@@ -364,6 +378,22 @@ def repair_obvious_double_errors(
     repaired_onsets = 0
     pickup_double_conflicts = 0
     pickup_double_objects_removed = 0
+
+    def strictly_inside(owner: dict, time: float) -> bool:
+        start = float(owner["time"])
+        end = start + max(0.0, float(owner.get("duration", 0.0)))
+        return start + 1.0e-6 < time < end - 1.0e-6
+
+    holds = [
+        event for event in result
+        if int(event.get("semantic_type", -1)) == 3
+        and float(event.get("duration", 0.0)) > 1.0e-6
+    ]
+
+    def has_same_lane_hold(event: dict) -> bool:
+        return any(int(hold.get("lane", -1)) == int(event.get("lane", -2))
+                   and strictly_inside(hold, float(event["time"]))
+                   for hold in holds)
 
     def _remove_event(event: dict) -> bool:
         identity = id(event)
@@ -384,6 +414,18 @@ def repair_obvious_double_errors(
             if int(event.get("semantic_type", -1)) in PICKUP_TYPES
         ]
         if pickups:
+            by_lane = {int(event["lane"]): event for event in group}
+            pair = tuple(int(by_lane[lane].get("semantic_type", -1))
+                         for lane in (0, 1))
+            # A gear necessarily moves the player to the other lane, so a
+            # cross-lane note or heart is a legal prompt. Monster + note and
+            # double note still require hold support on every note lane.
+            supported = (set(pair) in ({2, 6}, {2, 7})
+                         or pair in ((1, 7), (7, 1), (7, 7))
+                         and all(has_same_lane_hold(event) for event in pickups
+                                 if int(event.get("semantic_type", -1)) == 7))
+            if supported:
+                continue
             non_pickups = [event for event in group if event not in pickups]
             # A pickup must not act as one half of a double-track obstacle.
             # If both lanes contain pickups, retain only the more confident one
@@ -414,38 +456,23 @@ def repair_obvious_double_errors(
         keep["duplicate_repair"] = "kept_higher_confidence"
         repaired_onsets += 1
 
-    def strictly_inside(owner: dict, time: float) -> bool:
-        start = float(owner["time"])
-        end = start + max(0.0, float(owner.get("duration", 0.0)))
-        return start + 1.0e-6 < time < end - 1.0e-6
-
-    holds = [
-        event for event in result
-        if id(event) not in removed_ids
-        and int(event.get("semantic_type", -1)) == 3
-        and float(event.get("duration", 0.0)) > 1.0e-6
-    ]
+    holds = [event for event in holds if id(event) not in removed_ids]
     opposite_hold_pickups_removed = 0
-    for pickup in result:
-        if (id(pickup) in removed_ids
-                or int(pickup.get("semantic_type", -1)) not in PICKUP_TYPES):
-            continue
-        pickup_time = float(pickup["time"])
-        pickup_lane = int(pickup.get("lane", -1))
-        if any(int(hold.get("lane", -1)) != pickup_lane
-               and strictly_inside(hold, pickup_time) for hold in holds):
-            opposite_hold_pickups_removed += int(_remove_event(pickup))
+    # Opposite-lane pickups during a hold are official input prompts and are
+    # no longer deleted merely for being inside that time span.
 
     mashes = [
         event for event in result
         if id(event) not in removed_ids
         and int(event.get("semantic_type", -1)) == 8
-        and str(event.get("ibms_id", "")).upper() == "0G"
         and float(event.get("duration", 0.0)) > 1.0e-6
     ]
     hold_mash_conflicts = 0
     surviving_mashes = []
     for mash in mashes:
+        # A mash starting during an active hold is treated as a sustained-input
+        # conflict on either lane.  Keep the earlier hold and remove the later
+        # mash; ordinary notes/hearts retain their separate contextual rules.
         if any(strictly_inside(hold, float(mash["time"])) for hold in holds):
             hold_mash_conflicts += int(_remove_event(mash))
         else:
@@ -454,10 +481,10 @@ def repair_obvious_double_errors(
     mash_monster_conflicts = 0
     for event in result:
         if (id(event) in removed_ids
-                or int(event.get("semantic_type", -1)) != 1
-                or str(event.get("ibms_id", "")).upper() in BOSS_PLAY_IDS):
+                or int(event.get("semantic_type", -1)) <= 0):
             continue
-        if any(strictly_inside(mash, float(event["time"]))
+        if any(id(mash) not in removed_ids and event is not mash
+               and strictly_inside(mash, float(event["time"]))
                for mash in surviving_mashes):
             mash_monster_conflicts += int(_remove_event(event))
 
@@ -539,6 +566,7 @@ def repair_obvious_double_errors(
         "opposite_hold_pickups_removed": opposite_hold_pickups_removed,
         "hold_mash_conflicts": hold_mash_conflicts,
         "mash_monster_conflicts": mash_monster_conflicts,
+        "mash_action_conflicts": mash_monster_conflicts,
         "idle_boss_visits_removed": len(idle_visit_details),
         "idle_boss_controls_removed": idle_controls_removed,
         "idle_boss_visit_details": idle_visit_details,
